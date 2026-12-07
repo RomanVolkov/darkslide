@@ -41,7 +41,7 @@ Darkslide is that tool.
 
 **Workflow**
 - Persistent editing sessions (tmux-style palette)
-- Apple Photos integration: open your iCloud Photos library (`⇧⌘O`) with viewport-only thumbnails and on-demand iCloud downloads, save edits back non-destructively (`⌘S` / `⇧⌘S`), or launch via Photos.app **Edit With → Darkslide**
+- Apple Photos integration (`⇧⌘O` library mode, `⌘S`/`⇧⌘S` save-back, and Photos.app **Edit With → Darkslide**)
 - Copy/paste adjustments across a batch
 - Undo/redo for adjustments and for removing images
 - Filmstrip multi-selection (Shift-click, ⌘-click) with a context menu
@@ -49,6 +49,15 @@ Darkslide is that tool.
 - Bulk export with live progress, preserving EXIF
 - LUT import and management (`.cube`)
 - Full macOS menu bar with keyboard parity and an in-app shortcut reference (`?`)
+
+## Apple Photos
+
+Darkslide supports editing directly with Apple Photos while keeping Photos completely separate from your tracked disk-file sessions:
+
+- **iCloud Photos Library (`⇧⌘O` or File → Open Apple Photos...)**: opens *All Photos* (newest first) straight in Darkslide's filmstrip and fullscreen grid. Thumbnails load only for visible items (plus overscan) via PhotoKit, and full-res originals download from iCloud on demand — navigating away cancels in-flight downloads immediately.
+- **Non-destructive save-back (`⌘S` / `⇧⌘S`)**: slider adjustments persist locally in SQLite (created lazily on first edit, keyed by Photos asset ID). Press `⌘S` to commit the active photo or `⇧⌘S` to batch-save all modified photos back to Apple Photos with EXIF intact and Photos' native **Revert to Original** preserved.
+- **Photos.app Edit With**: right-click any photo in Photos.app → **Image → Edit With → Darkslide**. Opens in an ephemeral handoff mode (no `xattr`, DB row, or session created); press `⌘S` to save back to Photos.
+- **Safe by default**: removing/deleting is disabled in Apple Photos mode so assets are never deleted from your Photos library, external edits made on iOS/Photos are detected instead of overwritten, and Live Photos show a confirmation prompt before saving a still edit (reversible via *Revert to Original*).
 
 ## Design principles
 
@@ -63,7 +72,8 @@ Darkslide is that tool.
 - **Frontend**: Preact 10 + TypeScript, bundled with Vite. Preact runs through `preact/compat`, so components use `react` imports without shipping React.
 - **State**: Zustand stores; Immer for immutable updates.
 - **Rendering core** (`darkslide-core`): a strictly GPU pipeline built on [wgpu](https://wgpu.rs/)  with WGSL compute shaders. Color grading and film grain are fused into a single 3D-LUT pass; detail filters (texture, clarity, sharpening, denoise) run as separable passes; geometry (straighten, zoom/crop, perspective, distortion) is an inverse-affine GPU pass. Image decode/encode uses hardware-accelerated and SIMD paths.
-- **Persistence**: SQLite (via `rusqlite`) stores per-image adjustments keyed by a stable image identity, plus editing sessions. Images are resolved to stable UUIDs (with move/duplicate/UUID-heal handling).
+- **Persistence**: SQLite (via `rusqlite`) stores per-image adjustments keyed by a stable image identity (`xattr` UUID for disk files, `PHAsset.localIdentifier` for Apple Photos), plus editing sessions. Disk images are resolved to stable UUIDs (with move/duplicate/UUID-heal handling).
+- **Apple Photos bridge**: an in-process Swift static library (`src-tauri/swift-photos/`, linked against `Photos.framework`) exposed over a C-ABI handles PhotoKit permissions, viewport thumbnail caching/cancellation, cancellable iCloud downloads, and `PHContentEditingOutput` commits.
 - **Command architecture**: a single `commandDefinitions` registry maps every action to its label, accelerator, badge, and key predicate. Execution is centralized in `ActionService`, and the macOS menu bar emits the same command ids — so there is one source of truth for keyboard, menu, and pointer paths.
 - **Performance work**: coalesced preview renders with stale-response dropping, virtualized filmstrip (line + grid), a unified LRU thumbnail cache, progressive two-pass thumbnails (fast draft → view-aware HQ), adjacent-preview prefetching, and dedicated preview/thumbnail GPU channels so thumbnails never starve slider previews.
 - **Editing sessions**: every open auto-creates a persistent session (image list only); attaching a session reloads the view. Adjustments ride along via the image identity.
@@ -71,7 +81,7 @@ Darkslide is that tool.
 
 ## Getting started
 
-Requires macOS, [Rust](https://rustup.rs/), and [Bun](https://bun.sh/).
+Requires macOS 13+, Xcode Command Line Tools (Swift), [Rust](https://rustup.rs/), and [Bun](https://bun.sh/).
 
 ```bash
 bun install
