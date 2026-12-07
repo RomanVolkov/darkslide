@@ -192,7 +192,9 @@ pub async fn render_image(
     let result = render_image_direct(&img, adjustments, &state.gpu, lut);
 
     if update_db
-        && let Err(err) = state.db_instance.update_adjustments(id, adjustments).await
+        && let Err(err) =
+            crate::photos::commands::persist_adjustments_for_origin(id, adjustments, true, state)
+                .await
     {
         log::error!("failed to save adjustments: {}", err);
     }

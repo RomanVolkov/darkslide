@@ -82,3 +82,73 @@ describe("session slice", () => {
         expect(thumbnailRegistry.has("b")).toBe(true);
     });
 });
+
+describe("workspaceMode and Photos dirty tracking", () => {
+    beforeEach(() => {
+        useAppState.setState({
+            workspaceMode: "files",
+            images: [],
+            activeIndex: 0,
+            selectedIds: new Set(),
+            sessionId: null,
+            photosAuthStatus: null,
+            photosDownloadProgress: null,
+            livePhotoWarningTarget: null,
+            suppressLivePhotoWarning: false,
+            savingPhotos: false,
+        });
+    });
+
+    it("guards deleteImages when workspaceMode is photos or external_edit", () => {
+        useAppState.getState().loadPhotosAssets([
+            {
+                id: "11111111-1111-1111-1111-111111111111",
+                asset_id: "ASSET-1/L0/001",
+                filename: "IMG_1.JPG",
+                created_at: 100,
+                width: 100,
+                height: 100,
+                is_live_photo: false,
+                adjustments: null,
+                committed_hash: null,
+                is_dirty: false,
+            },
+        ]);
+        useAppState.getState().deleteImages(new Set(["11111111-1111-1111-1111-111111111111"]));
+        expect(useAppState.getState().images).toHaveLength(1);
+    });
+
+    it("tracks isDirty on edits and clears on markImageCommitted", () => {
+        const id = "22222222-2222-2222-2222-222222222222";
+        useAppState.getState().loadPhotosAssets([
+            {
+                id,
+                asset_id: "ASSET-2/L0/001",
+                filename: "IMG_2.JPG",
+                created_at: 200,
+                width: 100,
+                height: 100,
+                is_live_photo: true,
+                adjustments: null,
+                committed_hash: null,
+                is_dirty: false,
+            },
+        ]);
+        expect(useAppState.getState().images[0]!.isDirty).toBe(false);
+
+        useAppState.getState().updateImage(id, (img) => {
+            img.adjustments.light.exposure = 0.3;
+            img.adjustments.color.temperature = 15;
+            img.adjustments.geometry.straighten = -1.5;
+        });
+        expect(useAppState.getState().images[0]!.isDirty).toBe(true);
+
+        useAppState.getState().markImageCommitted(id, "761b8921");
+        expect(useAppState.getState().images[0]!.isDirty).toBe(false);
+
+        useAppState.getState().updateImage(id, (img) => {
+            img.adjustments.light.contrast = 10;
+        });
+        expect(useAppState.getState().images[0]!.isDirty).toBe(true);
+    });
+});

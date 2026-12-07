@@ -41,6 +41,7 @@ Darkslide is that tool.
 
 **Workflow**
 - Persistent editing sessions (tmux-style palette)
+- Apple Photos integration: open your iCloud Photos library (`⇧⌘O`) with viewport-only thumbnails and on-demand iCloud downloads, save edits back non-destructively (`⌘S` / `⇧⌘S`), or launch via Photos.app **Edit With → Darkslide**
 - Copy/paste adjustments across a batch
 - Undo/redo for adjustments and for removing images
 - Filmstrip multi-selection (Shift-click, ⌘-click) with a context menu

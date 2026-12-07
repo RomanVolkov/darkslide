@@ -39,6 +39,7 @@ export enum RegistrationID {
     geometry = "geometry",
     lut = "lut",
     eraseConfirm = "eraseConfirm",
+    livePhotoWarning = "livePhotoWarning",
     session = "session",
 }
 

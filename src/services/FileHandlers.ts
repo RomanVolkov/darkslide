@@ -39,6 +39,10 @@ export async function loadImages(
         }
     }
 
+    const leavingNonFilesMode = store.getState().workspaceMode !== "files";
+    const effectiveReplace = replace || leavingNonFilesMode;
+    const effectiveCreateSession = createSession || leavingNonFilesMode;
+
     // A replace-load supersedes whatever is in memory: drop the previous
     // images' backend caches first so base_images / base_images_cache /
     // exif_cache / thumbnails do not leak across opens. Session membership is
@@ -47,7 +51,7 @@ export async function loadImages(
     // load_images_batch (which may re-insert the same ids) and evict freshly
     // loaded images. The previous session's frontend thumbnails and rendered
     // preview are erased outright, so no stale pixel state survives a switch.
-    if (replace) {
+    if (effectiveReplace) {
         await filmstripHistory.clear(true);
         const staleIds = store.getState().images.map((img) => img.id);
         if (staleIds.length > 0) {
@@ -59,6 +63,8 @@ export async function loadImages(
         }
         thumbnailRegistry.clear();
         store.getState().setRenderedPreview(null, null, null);
+        store.getState().setPhotosDownloadProgress(null);
+        store.getState().setLivePhotoWarningTarget(null);
     }
 
     store.getState().setLoadProgress({ done: 0, total: targetPaths.length });
@@ -80,10 +86,11 @@ export async function loadImages(
     }
 
     store.getState().setLoadProgress(null);
-    store.getState().loadImages(result, replace);
+    store.getState().setWorkspaceMode("files");
+    store.getState().loadImages(result, effectiveReplace);
     setActivePanel(Panel.Adjustments);
 
-    if (createSession) {
+    if (effectiveCreateSession) {
         try {
             const result = await processor.backend.createSession?.(targetPaths);
             if (result) {

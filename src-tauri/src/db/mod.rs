@@ -43,16 +43,23 @@ pub struct ImageRecord {
     pub current_path: Option<Box<std::path::Path>>,
     pub file_size: u64,
     pub adjustments: Adjustments,
+    pub photos_asset_id: Option<String>,
+    pub last_committed_hash: Option<String>,
 }
 
+const IMAGE_RECORD_COLUMNS: &str =
+    "uuid, current_path, file_size, adjustments, photos_asset_id, last_committed_hash";
+
 impl ImageRecord {
-    /// Maps a `SELECT uuid, current_path, file_size, adjustments` row into an
-    /// `ImageRecord`. Shared by all image-record queries so the column order
+    /// Maps a `SELECT uuid, current_path, file_size, adjustments, photos_asset_id, last_committed_hash`
+    /// row into an `ImageRecord`. Shared by all image-record queries so the column order
     /// and JSON/UUID parsing live in one place.
     fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
         let uuid_str: String = row.get(0)?;
         let path_str: String = row.get(1)?;
         let adj_json: String = row.get(3)?;
+        let photos_asset_id: Option<String> = row.get(4)?;
+        let last_committed_hash: Option<String> = row.get(5)?;
         Ok(Self {
             id: uuid::Uuid::parse_str(&uuid_str).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -61,8 +68,12 @@ impl ImageRecord {
                     Box::new(e),
                 )
             })?,
-            current_path: Some(Box::from(std::path::Path::new(&path_str))),
-            file_size: row.get::<_, u32>(2)? as u64,
+            current_path: if path_str.is_empty() {
+                None
+            } else {
+                Some(Box::from(std::path::Path::new(&path_str)))
+            },
+            file_size: row.get::<_, i64>(2)? as u64,
             adjustments: parse_adjustments(&adj_json).map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
                     3,
@@ -70,6 +81,8 @@ impl ImageRecord {
                     Box::new(e),
                 )
             })?,
+            photos_asset_id,
+            last_committed_hash,
         })
     }
 }
@@ -133,6 +146,12 @@ fn migrate_legacy_curve(value: &mut serde_json::Value) {
 /// resulting table shapes against the on-disk DB. The source of truth is the
 /// migration files themselves, so no hand-maintained list can drift away
 /// from them.
+pub fn migrate_to_version(conn: &mut Connection, version: usize) -> Result<(), String> {
+    MIGRATIONS
+        .to_version(conn, version)
+        .map_err(|e| e.to_string())
+}
+
 pub fn validate_schema(conn: &Connection) -> Result<(), String> {
     let mut ref_conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
     MIGRATIONS
@@ -442,10 +461,9 @@ impl Db {
     pub async fn find_image_by_uuid(&self, id: uuid::Uuid) -> Result<Option<ImageRecord>, String> {
         self.call(move |conn| {
             let mut cmd = conn
-                .prepare(
-                    "SELECT uuid, current_path, file_size, adjustments \
-                 FROM image_record WHERE uuid = ?1",
-                )
+                .prepare(&format!(
+                    "SELECT {IMAGE_RECORD_COLUMNS} FROM image_record WHERE uuid = ?1"
+                ))
                 .map_err(|e| e.to_string())?;
 
             let result = cmd.query_one([id.to_string()], ImageRecord::from_row);
@@ -459,7 +477,7 @@ impl Db {
         .await
     }
 
-    // 2. Search by current_path + file_size
+    // 2. Search by current_path + file_size (disk records only)
     pub async fn find_image_by_path_and_size(
         &self,
         current_path: &std::path::Path,
@@ -469,10 +487,10 @@ impl Db {
 
         self.call(move |conn| {
             let mut cmd = conn
-                .prepare(
-                    "SELECT uuid, current_path, file_size, adjustments \
-                 FROM image_record WHERE current_path = ?1 AND file_size = ?2",
-                )
+                .prepare(&format!(
+                    "SELECT {IMAGE_RECORD_COLUMNS} FROM image_record \
+                     WHERE current_path = ?1 AND file_size = ?2 AND photos_asset_id IS NULL"
+                ))
                 .map_err(|e| e.to_string())?;
 
             let path_str = path.to_string_lossy();
@@ -486,6 +504,141 @@ impl Db {
                 Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
                 Err(e) => Err(e.to_string()),
             }
+        })
+        .await
+    }
+
+    // 2b. Search by Apple Photos asset localIdentifier
+    pub async fn find_image_by_photos_asset_id(
+        &self,
+        asset_id: &str,
+    ) -> Result<Option<ImageRecord>, String> {
+        let asset_id = asset_id.to_owned();
+        self.call(move |conn| {
+            let mut cmd = conn
+                .prepare(&format!(
+                    "SELECT {IMAGE_RECORD_COLUMNS} FROM image_record WHERE photos_asset_id = ?1"
+                ))
+                .map_err(|e| e.to_string())?;
+
+            let result = cmd.query_one([asset_id], ImageRecord::from_row);
+
+            match result {
+                Ok(rec) => Ok(Some(rec)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await
+    }
+
+    // 2c. Batch lookup of Apple Photos image records (chunked for SQLite parameter limits)
+    pub async fn find_images_by_photos_asset_ids(
+        &self,
+        asset_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, ImageRecord>, String> {
+        if asset_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ids = asset_ids.to_vec();
+        self.call(move |conn| {
+            let mut map = std::collections::HashMap::new();
+            for chunk in ids.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT {IMAGE_RECORD_COLUMNS} FROM image_record \
+                     WHERE photos_asset_id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), ImageRecord::from_row)
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let rec = row.map_err(|e| e.to_string())?;
+                    if let Some(ref aid) = rec.photos_asset_id {
+                        map.insert(aid.clone(), rec);
+                    }
+                }
+            }
+            Ok(map)
+        })
+        .await
+    }
+
+    // 2d. Lazy upsert of a Photos asset record on first non-default adjustment
+    pub async fn upsert_photos_image_record(
+        &self,
+        id: uuid::Uuid,
+        asset_id: &str,
+        adjustments: &Adjustments,
+    ) -> Result<ImageRecord, String> {
+        let asset_id = asset_id.to_owned();
+        let adjustments_clone = adjustments.clone();
+        let adj_json = serde_json::to_string(adjustments).map_err(|e| e.to_string())?;
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO image_record (uuid, current_path, file_size, adjustments, photos_asset_id) \
+                 VALUES (?1, '', 0, ?2, ?3) \
+                 ON CONFLICT(photos_asset_id) WHERE photos_asset_id IS NOT NULL \
+                 DO UPDATE SET adjustments = excluded.adjustments",
+                params![id.to_string(), adj_json, asset_id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mut cmd = conn
+                .prepare(&format!(
+                    "SELECT {IMAGE_RECORD_COLUMNS} FROM image_record WHERE photos_asset_id = ?1"
+                ))
+                .map_err(|e| e.to_string())?;
+            cmd.query_one([asset_id], ImageRecord::from_row)
+                .map_err(|e| e.to_string())
+                .map(|mut rec| {
+                    rec.adjustments = adjustments_clone;
+                    rec
+                })
+        })
+        .await
+    }
+
+    // 2e. Update last_committed_hash after saving edits back to Apple Photos
+    pub async fn set_last_committed_hash(
+        &self,
+        id: uuid::Uuid,
+        hash: Option<&str>,
+    ) -> Result<(), String> {
+        let hash_owned = hash.map(|s| s.to_owned());
+        self.call(move |conn| {
+            let affected = conn
+                .execute(
+                    "UPDATE image_record SET last_committed_hash = ?1 WHERE uuid = ?2",
+                    params![hash_owned, id.to_string()],
+                )
+                .map_err(|e| e.to_string())?;
+            if affected == 0 {
+                Err(format!("no image_record found for uuid {}", id))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+    }
+
+    // 2f. Reset adjustments and clear committed hash when an external edit is detected in Photos
+    pub async fn reset_photos_adjustments(
+        &self,
+        asset_id: &str,
+        adjustments: &Adjustments,
+    ) -> Result<(), String> {
+        let asset_id = asset_id.to_owned();
+        let adj_json = serde_json::to_string(adjustments).map_err(|e| e.to_string())?;
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE image_record SET adjustments = ?1, last_committed_hash = NULL \
+                 WHERE photos_asset_id = ?2",
+                params![adj_json, asset_id],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
         })
         .await
     }
@@ -525,6 +678,8 @@ impl Db {
                 current_path: path,
                 file_size,
                 adjustments,
+                photos_asset_id: None,
+                last_committed_hash: None,
             })
         })
         .await
@@ -593,6 +748,8 @@ impl Db {
                 current_path: Some(new_path_box),
                 file_size,
                 adjustments,
+                photos_asset_id: None,
+                last_committed_hash: None,
             })
         })
         .await

@@ -35,6 +35,8 @@ type ThumbRequest = { id: string; adj: typeof DEFAULT_ADJUSTMENTS; quality?: "fa
 
 let pendingItems: ThumbRequest[] = [];
 let allBatches: ThumbRequest[][] = [];
+let photoThumbBatches: string[][] = [];
+let cancelledPhotoThumbs: string[][] = [];
 /** When set, the mocked backend holds each batch until its resolver is invoked. */
 let gateBatches = false;
 let releaseBatch: (() => void) | null = null;
@@ -54,6 +56,20 @@ vi.mock("../../backend/index.ts", () => ({
                 await new Promise<void>((resolve) => { releaseBatch = resolve; });
             }
             return items.map(() => makePixelData());
+        }),
+        photosFetchThumbnails: vi.fn(async (assetIds: string[]) => {
+            photoThumbBatches.push(assetIds);
+            if (gateBatches) {
+                await new Promise<void>((resolve) => { releaseBatch = resolve; });
+            }
+            const map = new Map<string, PixelData | null>();
+            for (const aid of assetIds) {
+                map.set(aid, makePixelData());
+            }
+            return map;
+        }),
+        photosCancelThumbnails: vi.fn(async (assetIds: string[]) => {
+            cancelledPhotoThumbs.push(assetIds);
         }),
     })),
 }));
@@ -886,6 +902,53 @@ describe("Filmstrip", () => {
         // Wait another interval: allBatches should NOT keep increasing
         await new Promise(r => setTimeout(r, 150));
         expect(allBatches.length).toBe(finalCount);
+    });
+
+    it("fetches PhotoKit thumbnails ONLY for visible items + overscan and hides delete UI in photos mode", async () => {
+        photoThumbBatches = [];
+        cancelledPhotoThumbs = [];
+        thumbnailRegistry.clear();
+
+        const images: ImageEntry[] = Array.from({ length: 120 }, (_, i) => ({
+            id: `photo-uuid-${i}`,
+            filename: `IMG_${i}.JPG`,
+            adjustments: DEFAULT_ADJUSTMENTS,
+            photosAssetId: `ASSET-${i}/L0/001`,
+            isAcquired: false,
+            isDirty: i === 0,
+        }));
+
+        useAppState.setState(() => ({
+            workspaceMode: "photos",
+            images,
+            activeIndex: 0,
+            filmstripView: "strip",
+        }));
+
+        render(<Filmstrip focused={false} />);
+
+        await waitFor(() => {
+            expect(photoThumbBatches.length).toBeGreaterThan(0);
+        });
+
+        const requested = new Set(photoThumbBatches.flat());
+        expect(requested.has("ASSET-0/L0/001")).toBe(true);
+        // Far offscreen items must NOT be requested
+        expect(requested.has("ASSET-119/L0/001")).toBe(false);
+        expect(requested.size).toBeLessThan(40);
+        // Unacquired Photos items must not invoke GPU renderThumbnails
+        expect(allBatches.length).toBe(0);
+
+        // Delete hover button and context-menu item are hidden in photos mode
+        expect(screen.queryByTestId("filmstrip-delete-btn-photo-uuid-0")).toBeNull();
+        expect(screen.getByTestId("filmstrip-dirty-dot-photo-uuid-0")).toBeInTheDocument();
+
+        const item0 = screen.getByTestId("filmstrip-item-photo-uuid-0");
+        fireEvent.contextMenu(item0, { clientX: 50, clientY: 50 });
+        expect(screen.queryByText(/Remove.*from Session/)).toBeNull();
+
+        // Restore files mode for subsequent tests
+        useAppState.setState({ workspaceMode: "files" });
     });
 });
 

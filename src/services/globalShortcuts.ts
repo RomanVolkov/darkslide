@@ -10,7 +10,7 @@ export function registerGlobalShortcuts(processor: ImageProcessor): () => void {
     keyboardManager.register(RegistrationID.global, (e: NormalizedKeyEvent): boolean => {
         debug.log("global: " + e.key + " " + e.type + " ");
         const store = useAppState;
-        const { images, focusPanel, showExport, showKeymap, showEraseConfirm, showSessions } = store.getState();
+        const { images, focusPanel, showExport, showKeymap, showEraseConfirm, showSessions, livePhotoWarningTarget } = store.getState();
         const isTextTarget = (e.origin?.target instanceof HTMLInputElement && e.origin.target.type !== "range") || e.origin?.target instanceof HTMLTextAreaElement;
         if (isTextTarget) {
             if (e.type === KeyboardEventType.down && e.key === Key.Escape) {
@@ -63,6 +63,10 @@ export function registerGlobalShortcuts(processor: ImageProcessor): () => void {
                     ActionService.closeSessions();
                     return true;
                 }
+                if (e.key === Key.Escape && livePhotoWarningTarget) {
+                    store.getState().setLivePhotoWarningTarget(null);
+                    return true;
+                }
                 if (e.shift && e.meta && e.alt && (e.origin?.code === "KeyX" || e.key === Key.x || e.key === Key.X)) {
                     ActionService.execute(CommandId.EditEraseDb, processor);
                     return true;
@@ -79,6 +83,18 @@ export function registerGlobalShortcuts(processor: ImageProcessor): () => void {
                     } else {
                         setActivePanel(Panel.Adjustments);
                     }
+                    return true;
+                }
+                if (e.meta && e.shift && (e.key === Key.o || e.key === Key.O)) {
+                    ActionService.execute(CommandId.OpenApplePhotos, processor);
+                    return true;
+                }
+                if (e.meta && !e.shift && (e.key === Key.s || e.key === Key.S)) {
+                    ActionService.execute(CommandId.SaveToPhotos, processor);
+                    return true;
+                }
+                if (e.meta && e.shift && (e.key === Key.s || e.key === Key.S)) {
+                    ActionService.execute(CommandId.SaveAllToPhotos, processor);
                     return true;
                 }
                 if (e.key === Key.o && !e.meta) {

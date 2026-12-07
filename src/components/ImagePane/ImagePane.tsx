@@ -9,6 +9,7 @@ export const ImagePane = memo(() => {
     const activeImage = useAppState(s => s.images[s.activeIndex]);
     const pixels = useAppState(s => s.renderedData);
     const renderedImageId = useAppState(s => s.renderedImageId);
+    const downloadProgress = useAppState(s => s.photosDownloadProgress);
     const containerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const bitmapRef = useRef<ImageBitmap | null>(null);
@@ -107,12 +108,28 @@ export const ImagePane = memo(() => {
         !!bitmapRef.current
     );
 
+    const showDownloadOverlay =
+        !!activeImage &&
+        !!downloadProgress &&
+        downloadProgress.id === activeImage.id;
+
     return (
         <div ref={containerRef} data-testid="image-pane" className={s.imagePane}>
             {hasContent
                 ? <canvas ref={canvasRef} style={{ display: "block", width: "100%", height: "100%" }} />
                 : <div className={s.imagePlaceholder} />}
             <GeometryOverlay />
+            {showDownloadOverlay && (
+                <div className={s.icloudDownloadPill} data-testid="icloud-download-progress">
+                    <span className={s.icloudDownloadSpinner} aria-hidden />
+                    <span>
+                        Downloading from iCloud
+                        {downloadProgress.progress > 0
+                            ? ` · ${Math.round(downloadProgress.progress * 100)}%`
+                            : "…"}
+                    </span>
+                </div>
+            )}
         </div>
     );
 });

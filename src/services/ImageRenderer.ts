@@ -3,6 +3,7 @@ import { useAppState } from "../state/appState";
 import { DEFAULT_ADJUSTMENTS } from "../types/adjustments";
 import type { Adjustments } from "../backend/types";
 import { invoke } from "@tauri-apps/api/core";
+import { acquirePhotosAsset } from "./PhotosHandlers";
 
 export const ADJ_COALESCE_MS = 25;
 export const NAV_COALESCE_MS = 40;
@@ -34,6 +35,21 @@ function getOriginalAdjustments(rotation: number): Adjustments {
     return { ...DEFAULT_ADJUSTMENTS, rotation };
 }
 
+function notifyActiveImageToBackend(state: ReturnType<typeof useAppState.getState>, curIdx: number): void {
+    const curImg = state.images[curIdx];
+    if (!curImg || curImg.isAcquired === false) return;
+    const adjacentIds: string[] = [];
+    const prev = state.images[curIdx - 1];
+    if (curIdx > 0 && prev && prev.isAcquired !== false) {
+        adjacentIds.push(prev.id);
+    }
+    const next = state.images[curIdx + 1];
+    if (curIdx + 1 < state.images.length && next && next.isAcquired !== false) {
+        adjacentIds.push(next.id);
+    }
+    invoke("set_active_image", { id: curImg.id, adjacent_ids: adjacentIds }).catch(() => {});
+}
+
 function subscribeToActiveImage(callback: (reason: RenderReason) => void) {
     return useAppState.subscribe((state, prevState) => {
         const curIdx = state.activeIndex;
@@ -42,18 +58,17 @@ function subscribeToActiveImage(callback: (reason: RenderReason) => void) {
         const prevImg = prevState.images[prevIdx];
         const idChanged = curImg?.id !== prevImg?.id;
         const showOriginalChanged = state.showOriginal !== prevState.showOriginal;
+        const justAcquired = !idChanged && prevImg?.isAcquired === false && curImg?.isAcquired === true;
         if (idChanged) {
-            const adjacentIds: string[] = [];
-            const prev = state.images[curIdx - 1];
-            if (curIdx > 0 && prev) {
-                adjacentIds.push(prev.id);
+            if (curImg && curImg.isAcquired !== false) {
+                notifyActiveImageToBackend(state, curIdx);
+            } else if (!curImg) {
+                invoke("set_active_image", { id: "", adjacent_ids: [] }).catch(() => {});
             }
-            const next = state.images[curIdx + 1];
-            if (curIdx + 1 < state.images.length && next) {
-                adjacentIds.push(next.id);
-            }
-            invoke("set_active_image", { id: curImg?.id ?? "", adjacent_ids: adjacentIds }).catch(() => {});
             callback("nav");
+        } else if (justAcquired) {
+            notifyActiveImageToBackend(state, curIdx);
+            callback("immediate");
         } else if (showOriginalChanged) {
             callback("immediate");
         } else if (curImg?.adjustments !== prevImg?.adjustments) {
@@ -90,17 +105,8 @@ export class ImageRenderer {
         const state = useAppState.getState();
         const curIdx = state.activeIndex;
         const activeImage = state.images[curIdx];
-        if (activeImage) {
-            const adjacentIds: string[] = [];
-            const prev = state.images[curIdx - 1];
-            if (curIdx > 0 && prev) {
-                adjacentIds.push(prev.id);
-            }
-            const next = state.images[curIdx + 1];
-            if (curIdx + 1 < state.images.length && next) {
-                adjacentIds.push(next.id);
-            }
-            invoke("set_active_image", { id: activeImage.id, adjacent_ids: adjacentIds }).catch(() => {});
+        if (activeImage && activeImage.isAcquired !== false) {
+            notifyActiveImageToBackend(state, curIdx);
         }
         this.unsubscribe = subscribeToActiveImage((reason) => this.scheduleRender(reason));
         this.scheduleRender("immediate");
@@ -175,6 +181,29 @@ export class ImageRenderer {
         }
 
         const targetId = activeImage.id;
+        if (activeImage.photosAssetId && activeImage.isAcquired === false) {
+            this.scheduled = null;
+            void acquirePhotosAsset(activeImage, useAppState, this.processor, false).then((ok) => {
+                if (!ok) return;
+                const latest = useAppState.getState();
+                const currentActive = latest.images[latest.activeIndex];
+                if (currentActive?.id !== targetId || currentActive.isAcquired === false) return;
+                notifyActiveImageToBackend(latest, latest.activeIndex);
+                const latestAdj = latest.showOriginal
+                    ? getOriginalAdjustments(currentActive.adjustments.rotation)
+                    : currentActive.adjustments;
+                this.processor.render(targetId, latestAdj, renderCount, (_id, data, histogram, count) => {
+                    if (count < this.lastRenderedCount) return;
+                    const cur = useAppState.getState();
+                    if (cur.images[cur.activeIndex]?.id === targetId) {
+                        this.lastRenderedCount = count;
+                        cur.setRenderedPreview(data, histogram, targetId);
+                    }
+                });
+            });
+            return;
+        }
+
         this.processor.render(targetId, adj, renderCount, (_id, data, histogram, count) => {
             if (count < this.lastRenderedCount) return;
             const current = useAppState.getState();

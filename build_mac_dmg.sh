@@ -72,6 +72,7 @@ echo "▶ Version ${VERSION} (build ${BUILD})"
 echo "▶ Signing ${APP_NAME}.app..."
 codesign \
 	--sign "Developer ID Application: Roman Volkov (${DEVELOPER_ID})" \
+	--entitlements "${PROJECT_DIR}/src-tauri/Entitlements.plist" \
 	--force --options runtime --timestamp --deep \
 	"${APP_BUNDLE}"
 

@@ -56,6 +56,39 @@
   user-select: none;
 }
 
+.modePill {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(14, 14, 16, 0.76);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  pointer-events: none;
+  user-select: none;
+}
+
+.modePillDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+}
+
+.modePillHint {
+  color: var(--text-tertiary);
+  font-size: 10px;
+}
+
 /* ─── Loading screen ─────────────────────────────────────────────────────── */
 
 .loadingScreen {

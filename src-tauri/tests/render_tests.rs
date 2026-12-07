@@ -6,7 +6,7 @@ use darkslide_lib::render::service::{
     render_thumbnails_tiered, resolve_lut, thumbnail_cache_key, thumbnail_cache_key_with_quality,
     ThumbnailRequest,
 };
-use darkslide_lib::types::AppState;
+use darkslide_lib::types::{AppState, ImageOrigin};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -19,9 +19,13 @@ fn test_lru_cache<K: std::hash::Hash + Eq, V>(cap: usize) -> Arc<Mutex<LruCache<
 
 fn create_test_app_state(
     db: Arc<Db>,
-    base_images: Arc<Mutex<HashMap<String, std::path::PathBuf>>>,
+    base_images: Arc<Mutex<HashMap<String, ImageOrigin>>>,
     base_images_cache: Arc<Mutex<LruCache<String, ProcessedImage>>>,
 ) -> AppState {
+    let photos_service = Arc::new(darkslide_lib::photos::PhotosService::new(
+        Arc::new(darkslide_lib::photos::mock::MockPhotosBackend::default()),
+        db.clone(),
+    ));
     AppState {
         base_images,
         base_images_cache,
@@ -31,6 +35,8 @@ fn create_test_app_state(
         db_instance: db,
         gpu: Arc::new(darkslide_core::GpuState::init().expect("gpu init")),
         active_image_id: Arc::new(Mutex::new(None)),
+        photos_service,
+        active_photos_acquire: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -122,7 +128,7 @@ fn test_load_or_decode_concurrent_misses_do_not_deadlock() {
     base_images
         .lock()
         .unwrap()
-        .insert(test_uuid.to_string(), img_path);
+        .insert(test_uuid.to_string(), ImageOrigin::Disk(img_path));
     let base_images_cache = test_lru_cache(16);
 
     let mut handles = Vec::with_capacity(4);
@@ -531,7 +537,7 @@ fn test_load_or_decode_preview_then_thumbnail_hits_cache() {
     base_images
         .lock()
         .unwrap()
-        .insert(test_uuid.to_string(), img_path.clone());
+        .insert(test_uuid.to_string(), ImageOrigin::Disk(img_path.clone()));
     let base_images_cache = test_lru_cache(16);
 
     let preview = load_or_decode_image(
@@ -582,7 +588,7 @@ async fn test_thumbnail_pool_concurrency_and_execution() {
         };
         let encoded = darkslide_core::encode(&source, ImageType::PNG(PngCompressionLevel::Fast)).unwrap();
         std::fs::write(&img_path, encoded).unwrap();
-        base_images.lock().unwrap().insert(test_uuid.to_string(), img_path);
+        base_images.lock().unwrap().insert(test_uuid.to_string(), ImageOrigin::Disk(img_path));
         items.push((test_uuid, Adjustments::default()));
     }
 
@@ -615,7 +621,7 @@ async fn test_prefetch_previews_populates_base_images_cache() {
         };
         let encoded = darkslide_core::encode(&source, ImageType::PNG(PngCompressionLevel::Fast)).unwrap();
         std::fs::write(&img_path, encoded).unwrap();
-        base_images.lock().unwrap().insert(test_uuid.to_string(), img_path);
+        base_images.lock().unwrap().insert(test_uuid.to_string(), ImageOrigin::Disk(img_path));
         prefetch_uuids.push(test_uuid);
     }
 
@@ -654,7 +660,7 @@ async fn test_render_thumbnails_tiered() {
     };
     let encoded = darkslide_core::encode(&source, ImageType::PNG(PngCompressionLevel::Fast)).unwrap();
     std::fs::write(&img_path, encoded).unwrap();
-    base_images.lock().unwrap().insert(test_uuid.to_string(), img_path);
+    base_images.lock().unwrap().insert(test_uuid.to_string(), ImageOrigin::Disk(img_path));
 
     let fast_req = vec![ThumbnailRequest {
         id: test_uuid,
@@ -714,7 +720,7 @@ async fn test_render_thumbnails_tiered_lut_deduplication() {
         };
         let encoded = darkslide_core::encode(&source, ImageType::PNG(PngCompressionLevel::Fast)).unwrap();
         std::fs::write(&img_path, encoded).unwrap();
-        base_images.lock().unwrap().insert(test_uuid.to_string(), img_path);
+        base_images.lock().unwrap().insert(test_uuid.to_string(), ImageOrigin::Disk(img_path));
 
         let mut adj = Adjustments::default();
         adj.lut_id = Some(lut_id as u32);
@@ -752,7 +758,7 @@ async fn test_render_thumbnails_tiered_matches_render_image_direct() {
     };
     let encoded = darkslide_core::encode(&source, ImageType::PNG(PngCompressionLevel::Fast)).unwrap();
     std::fs::write(&img_path, encoded).unwrap();
-    base_images.lock().unwrap().insert(test_uuid.to_string(), img_path);
+    base_images.lock().unwrap().insert(test_uuid.to_string(), ImageOrigin::Disk(img_path));
     base_images_cache
         .lock()
         .unwrap()
@@ -814,7 +820,7 @@ async fn test_parallel_export_correctness_and_completeness() {
         base_images
             .lock()
             .unwrap()
-            .insert(test_uuid.to_string(), img_path.clone());
+            .insert(test_uuid.to_string(), ImageOrigin::Disk(img_path.clone()));
         db.create_image_record(Some(img_path.as_path()), encoded.len() as u64)
             .await
             .expect("create record");
@@ -884,5 +890,109 @@ async fn test_resolve_image_preserves_zero_rotation_default() {
         .await
         .expect("resolve dummy");
     assert_eq!(adjustments.rotation, 0);
+}
+
+#[tokio::test]
+async fn test_external_edit_load_save_preserves_exif_and_skips_db_and_xattr() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let db_path = temp_dir.path().join("test.sqlite");
+    let db = Arc::new(Db::open(db_path).expect("open db"));
+    let base_images = Arc::new(Mutex::new(HashMap::new()));
+    let base_images_cache = test_lru_cache(16);
+    let state = create_test_app_state(db.clone(), base_images.clone(), base_images_cache);
+
+    let img_path = temp_dir.path().join("edit_with.jpg");
+    let source = ProcessedImage {
+        width: 32,
+        height: 32,
+        rgba: vec![100; 32 * 32 * 4].into(),
+    };
+    let encoded_jpg = darkslide_core::encode(&source, ImageType::JPG(95)).unwrap();
+    // Minimal TIFF EXIF block (little-endian, 1 IFD entry: Orientation=1)
+    let fake_exif: Vec<u8> = vec![
+        b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+        0x01, 0x00,
+        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    let jpg_with_exif = darkslide_core::exif::inject_exif(encoded_jpg, &fake_exif);
+    std::fs::write(&img_path, &jpg_with_exif).unwrap();
+
+    // Load via external edit path: no xattr, no DB record.
+    let (id, loaded_path, _adj) =
+        darkslide_lib::load_external_edit_internal(img_path.to_str().unwrap(), &state)
+            .expect("load external edit");
+    assert_eq!(loaded_path, img_path);
+    assert_eq!(
+        darkslide_lib::utils::get_file_uuid(img_path.to_str().unwrap()).unwrap(),
+        None,
+        "external edit must not write xattr UUID"
+    );
+    let uid = uuid::Uuid::parse_str(&id).unwrap();
+    assert!(
+        db.find_image_by_uuid(uid).await.unwrap().is_none(),
+        "external edit must not create DB record"
+    );
+
+    // Preview render and clear_all_adjustments must not create a DB record for ExternalTemp.
+    let mut adj = Adjustments::default();
+    adj.light.exposure = 1.5;
+    let _ = render_preview(uid, &adj, &state).await.expect("preview external edit");
+    assert!(
+        db.find_image_by_uuid(uid).await.unwrap().is_none(),
+        "previewing external edit must not insert DB row"
+    );
+    darkslide_lib::clear_all_adjustments_internal(&state)
+        .await
+        .expect("clear_all");
+    assert!(
+        db.find_image_by_uuid(uid).await.unwrap().is_none(),
+        "clear_all_adjustments must ignore ExternalTemp"
+    );
+
+    // Save external edit overwrites the target file with brighter pixels and preserves EXIF.
+    darkslide_lib::save_external_edit_internal(&id, &adj, &state)
+        .await
+        .expect("save external edit");
+
+    let saved_bytes = std::fs::read(&img_path).unwrap();
+    let extracted_exif = darkslide_core::exif::extract_exif(&saved_bytes, img_path.to_str().unwrap());
+    assert!(
+        extracted_exif.is_some(),
+        "save_external_edit must preserve EXIF metadata"
+    );
+    let decoded = darkslide_core::decode_image(&saved_bytes).expect("decode saved jpg");
+    assert!(
+        decoded.rgba[0] > 140,
+        "exposure +1.5 should brighten saved pixels, got {}",
+        decoded.rgba[0]
+    );
+}
+
+#[tokio::test]
+async fn test_save_external_edit_rejects_missing_and_disk_ids() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let db_path = temp_dir.path().join("test.sqlite");
+    let db = Arc::new(Db::open(db_path).expect("open db"));
+    let base_images = Arc::new(Mutex::new(HashMap::new()));
+    let base_images_cache = test_lru_cache(16);
+    let state = create_test_app_state(db, base_images.clone(), base_images_cache);
+
+    let adj = Adjustments::default();
+    let missing_err = darkslide_lib::save_external_edit_internal(
+        &uuid::Uuid::new_v4().to_string(),
+        &adj,
+        &state,
+    )
+    .await;
+    assert!(missing_err.is_err());
+
+    let disk_id = uuid::Uuid::new_v4().to_string();
+    base_images
+        .lock()
+        .unwrap()
+        .insert(disk_id.clone(), ImageOrigin::Disk(temp_dir.path().join("a.jpg")));
+    let disk_err = darkslide_lib::save_external_edit_internal(&disk_id, &adj, &state).await;
+    assert!(disk_err.is_err());
 }
 

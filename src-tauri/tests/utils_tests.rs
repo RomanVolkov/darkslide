@@ -14,12 +14,17 @@ fn test_lru_cache<K: std::hash::Hash + Eq, V>(cap: usize) -> Arc<Mutex<LruCache<
 
 fn test_app_state(db_path: &std::path::Path) -> AppState {
     let db = Arc::new(Db::open(db_path.to_path_buf()).expect("open db"));
-    let base_images = Arc::new(Mutex::new(HashMap::<String, std::path::PathBuf>::new()));
+    let base_images = Arc::new(Mutex::new(HashMap::<String, darkslide_lib::types::ImageOrigin>::new()));
     let base_images_cache = test_lru_cache::<String, darkslide_core::types::ProcessedImage>(16);
     let thumbnails = test_lru_cache::<String, Vec<u8>>(500);
     let lut_cache = Arc::new(Mutex::new(HashMap::<u32, (Arc<Vec<f32>>, usize)>::new()));
     let exif_cache = test_lru_cache::<String, Vec<u8>>(darkslide_lib::types::EXIF_CACHE_CAPACITY);
     let gpu = Arc::new(darkslide_core::GpuState::init().expect("gpu init"));
+
+    let photos_service = Arc::new(darkslide_lib::photos::PhotosService::new(
+        Arc::new(darkslide_lib::photos::mock::MockPhotosBackend::default()),
+        db.clone(),
+    ));
 
     AppState {
         base_images,
@@ -30,6 +35,8 @@ fn test_app_state(db_path: &std::path::Path) -> AppState {
         db_instance: db,
         gpu,
         active_image_id: Arc::new(Mutex::new(None)),
+        photos_service,
+        active_photos_acquire: Arc::new(Mutex::new(None)),
     }
 }
 

@@ -777,11 +777,16 @@ fn rename_session_internal_trims_valid_name() {
     assert_eq!(block_on(tdb.db.list_sessions()).unwrap()[0].name, "trip");
 }
 
-fn base_images(entries: &[(&str, &str)]) -> Mutex<HashMap<String, PathBuf>> {
+fn base_images(entries: &[(&str, &str)]) -> Mutex<HashMap<String, darkslide_lib::types::ImageOrigin>> {
     Mutex::new(
         entries
             .iter()
-            .map(|(id, path)| (id.to_string(), PathBuf::from(path)))
+            .map(|(id, path)| {
+                (
+                    id.to_string(),
+                    darkslide_lib::types::ImageOrigin::Disk(PathBuf::from(path)),
+                )
+            })
             .collect(),
     )
 }
@@ -919,6 +924,116 @@ fn find_matching_session_selects_most_recently_updated() {
         .expect("should find touched session");
     assert_eq!(found_after_touch.id, id1);
     assert_eq!(found_after_touch.name, "older");
+}
+
+#[test]
+fn photos_migration_04_rolls_back_and_reapplies_cleanly() {
+    let mut conn = rusqlite::Connection::open_in_memory().expect("in-memory sqlite");
+    darkslide_lib::db::migrate_to_version(&mut conn, 4).expect("migrate up to 4");
+    darkslide_lib::db::validate_schema(&conn).expect("schema valid at 4");
+
+    darkslide_lib::db::migrate_to_version(&mut conn, 3).expect("migrate down to 3");
+    darkslide_lib::db::migrate_to_version(&mut conn, 4).expect("re-apply up to 4");
+    darkslide_lib::db::validate_schema(&conn).expect("schema valid after re-apply");
+}
+
+#[test]
+fn photos_image_record_upsert_lookup_hash_and_reset() {
+    let tdb = TestDb::new();
+    let uid = uuid::Uuid::new_v4();
+    let asset_id = "ABCDEF-1234/L0/001";
+
+    assert!(
+        block_on(tdb.db.find_image_by_photos_asset_id(asset_id))
+            .unwrap()
+            .is_none()
+    );
+
+    let mut adj = Adjustments::default();
+    adj.light.exposure = 0.75;
+    let rec = block_on(tdb.db.upsert_photos_image_record(uid, asset_id, &adj))
+        .expect("upsert photos record");
+    assert_eq!(rec.id, uid);
+    assert!(rec.current_path.is_none());
+    assert_eq!(rec.photos_asset_id.as_deref(), Some(asset_id));
+    assert_eq!(rec.last_committed_hash, None);
+
+    // Updating the same asset keeps the original UUID and updates adjustments.
+    let mut adj2 = adj.clone();
+    adj2.light.contrast = 20;
+    let rec2 = block_on(
+        tdb.db
+            .upsert_photos_image_record(uuid::Uuid::new_v4(), asset_id, &adj2),
+    )
+    .expect("upsert update");
+    assert_eq!(rec2.id, uid);
+    assert_eq!(rec2.adjustments.light.contrast, 20);
+
+    // Disk path+size lookup must NOT collide with Photos rows (current_path='', file_size=0).
+    let disk_lookup = block_on(
+        tdb.db
+            .find_image_by_path_and_size(std::path::Path::new(""), 0),
+    )
+    .expect("disk lookup");
+    assert!(disk_lookup.is_none());
+
+    // Batch lookup across multiple IDs.
+    let uid2 = uuid::Uuid::new_v4();
+    let asset_id2 = "ZZZZZZ-9999/L0/001";
+    block_on(tdb.db.upsert_photos_image_record(uid2, asset_id2, &adj)).unwrap();
+    let found = block_on(tdb.db.find_images_by_photos_asset_ids(&[
+        asset_id.to_string(),
+        asset_id2.to_string(),
+        "MISSING/L0/001".to_string(),
+    ]))
+    .expect("batch lookup");
+    assert_eq!(found.len(), 2);
+    assert_eq!(found.get(asset_id).unwrap().id, uid);
+    assert_eq!(found.get(asset_id2).unwrap().id, uid2);
+
+    // Committed hash update & external edit reset.
+    let h = darkslide_lib::adjustments_hash::hash_adjustments_hex(&adj2);
+    block_on(tdb.db.set_last_committed_hash(uid, Some(&h))).expect("set committed hash");
+    let reloaded = block_on(tdb.db.find_image_by_photos_asset_id(asset_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.last_committed_hash.as_deref(), Some(h.as_str()));
+
+    block_on(tdb.db.reset_photos_adjustments(asset_id, &Adjustments::default()))
+        .expect("reset adjustments");
+    let after_reset = block_on(tdb.db.find_image_by_photos_asset_id(asset_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_reset.last_committed_hash, None);
+    assert_eq!(after_reset.adjustments.light.contrast, 0);
+}
+
+#[test]
+fn canonical_adjustments_hash_ignores_as_shot_wb_and_is_deterministic() {
+    use darkslide_lib::adjustments_hash::{hash_adjustments_hex, is_user_unedited};
+
+    let def = Adjustments::default();
+    assert!(is_user_unedited(&def));
+    let def_hash = hash_adjustments_hex(&def);
+    assert_eq!(def_hash, "f9e1c85e", "must match TypeScript hashAdjustmentsHex golden vector");
+
+    // Changing only as_shot_wb must not change the edit hash or mark edited.
+    let mut with_wb = def.clone();
+    with_wb.as_shot_wb.kelvin = Some(5200);
+    with_wb.as_shot_wb.neutral_rgb = Some([0.5, 1.0, 0.75]);
+    assert!(is_user_unedited(&with_wb));
+    assert_eq!(hash_adjustments_hex(&with_wb), def_hash);
+
+    // Editing a float slider changes the hash and marks edited.
+    let mut edited = with_wb.clone();
+    edited.light.exposure = 0.3;
+    edited.color.temperature = 15;
+    edited.geometry.straighten = -1.5;
+    assert!(!is_user_unedited(&edited));
+    let edited_hash = hash_adjustments_hex(&edited);
+    assert_eq!(edited_hash, "761b8921", "must match TypeScript hashAdjustmentsHex golden vector for edited floats");
+    assert_ne!(edited_hash, def_hash);
+    assert_eq!(edited_hash, hash_adjustments_hex(&edited));
 }
 
 

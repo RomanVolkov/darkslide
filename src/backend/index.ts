@@ -1,6 +1,13 @@
 import { PngCompression } from "../components/types";
 import type { PixelData, Histogram, Adjustments, LoadedImage } from "./types";
-import type { SessionSummary, CreateSessionResult } from "../types";
+import type {
+    SessionSummary,
+    CreateSessionResult,
+    PhotosAuthStatus,
+    PhotosAssetMeta,
+    AcquiredPhotosImage,
+    PhotosSaveResult,
+} from "../types";
 import { ImageFormat } from "../components/types";
 
 export interface RenderPreviewResult {
@@ -47,6 +54,33 @@ export interface ProcessingBackend {
     renameSession?: (id: number, name: string) => Promise<void>;
     /** Delete a session. */
     deleteSession?: (id: number) => Promise<void>;
+    /** Load a single ephemeral image handed off by Apple Photos "Edit With". */
+    loadExternalEdit?: (path: string) => Promise<LoadedImage>;
+    /** Overwrite an Apple Photos "Edit With" temp file in place. */
+    saveExternalEdit?: (id: string, adj: Adjustments) => Promise<void>;
+    /** Query macOS Apple Photos authorization status without prompting. */
+    photosAuthStatus?: () => Promise<PhotosAuthStatus>;
+    /** Request macOS Apple Photos read-write authorization. */
+    photosRequestAuth?: () => Promise<PhotosAuthStatus>;
+    /** Open macOS System Settings -> Privacy -> Photos. */
+    photosOpenPrivacySettings?: () => Promise<void>;
+    /** List all image assets in Apple Photos merged with local SQLite edit state. */
+    photosListAll?: () => Promise<PhotosAssetMeta[]>;
+    /** Fetch PhotoKit thumbnails for visible asset IDs in a single binary IPC batch. */
+    photosFetchThumbnails?: (assetIds: string[], maxDim: number) => Promise<Map<string, PixelData | null>>;
+    /** Cancel in-flight PhotoKit thumbnail requests for asset IDs that left the viewport. */
+    photosCancelThumbnails?: (assetIds: string[]) => Promise<void>;
+    /** Acquire full-res PhotoKit editing input (downloading from iCloud if needed). */
+    photosAcquireImage?: (id: string, assetId: string, isPrefetch?: boolean) => Promise<AcquiredPhotosImage>;
+    /** Cancel an in-flight PhotoKit editing input download. */
+    photosCancelAcquire?: (assetId: string) => Promise<void>;
+    /** Render and commit edits back to Apple Photos; returns the new committed hash. */
+    photosSaveImage?: (id: string, assetId: string, adj: Adjustments) => Promise<string>;
+    /** Batch-render and commit dirty edits back to Apple Photos. */
+    photosSaveAll?: (
+        items: { id: string; assetId: string; adjustments: Adjustments }[],
+        onProgress: (done: number, total: number) => void,
+    ) => Promise<PhotosSaveResult[]>;
 }
 
 let _backend: ProcessingBackend | null = null;

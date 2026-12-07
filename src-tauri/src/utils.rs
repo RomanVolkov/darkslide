@@ -323,18 +323,32 @@ pub async fn inject_exif(
     encoded: Vec<u8>,
     state: &crate::types::AppState,
 ) -> Vec<u8> {
-    let Some(original_path) = state
-        .db_instance
-        .find_image_by_uuid(uid)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|rec| rec.current_path)
-    else {
-        return encoded;
+    let id_str = uid.to_string();
+
+    // Prefer in-memory `ImageOrigin` so `ExternalTemp` and `Photos` assets
+    // (which have no `current_path` in SQLite) still preserve EXIF.
+    let in_memory_path = state
+        .base_images
+        .lock()
+        .unwrap()
+        .get(&id_str)
+        .map(|origin| origin.source_path().to_path_buf());
+
+    let original_path = match in_memory_path {
+        Some(p) => p,
+        None => match state
+            .db_instance
+            .find_image_by_uuid(uid)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|rec| rec.current_path)
+        {
+            Some(p) => p.into_path_buf(),
+            None => return encoded,
+        },
     };
 
-    let id_str = uid.to_string();
     let exif_cache = state.exif_cache.clone();
 
     // Fast path: EXIF bytes were extracted during a previous export.
@@ -348,7 +362,7 @@ pub async fn inject_exif(
     let path = original_path.clone();
     let path_str = original_path.to_string_lossy().to_string();
     let exif_bytes = match tokio::task::spawn_blocking(move || {
-        let raw = std::fs::read(path.as_ref()).ok()?;
+        let raw = std::fs::read(path.as_path()).ok()?;
         darkslide_core::exif::extract_exif(&raw, &path_str)
     })
     .await

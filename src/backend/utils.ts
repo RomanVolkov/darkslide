@@ -237,3 +237,49 @@ export function unpackThumbnails(buf: ArrayBuffer): PixelData[] {
     return results;
 }
 
+/**
+ * Parse the binary buffer returned by `photos_fetch_thumbnails_batch`.
+ *
+ * Layout:
+ *   [count: u32 LE]
+ *   for each item:
+ *     [asset_id_len: u32 LE] [asset_id: UTF-8]
+ *     [width: u32 LE] [height: u32 LE]
+ *     [rgba: width * height * 4 bytes] (empty when width === 0 || height === 0)
+ */
+export function unpackPhotosThumbnails(buf: ArrayBuffer): Map<string, PixelData | null> {
+    const results = new Map<string, PixelData | null>();
+    if (buf.byteLength < 4) {
+        throw new Error(`unpackPhotosThumbnails: buffer too small (${buf.byteLength} bytes)`);
+    }
+    const dv = new DataView(buf);
+    const dec = new TextDecoder();
+    let offset = 0;
+    const count = dv.getUint32(offset, true); offset += 4;
+
+    for (let i = 0; i < count; i++) {
+        if (offset + 4 > buf.byteLength) {
+            throw new Error(`unpackPhotosThumbnails: truncated asset id length at ${i}`);
+        }
+        const idLen = dv.getUint32(offset, true); offset += 4;
+        if (offset + idLen + 8 > buf.byteLength) {
+            throw new Error(`unpackPhotosThumbnails: truncated header at ${i}`);
+        }
+        const assetId = dec.decode(new Uint8Array(buf, offset, idLen)); offset += idLen;
+        const width = dv.getUint32(offset, true); offset += 4;
+        const height = dv.getUint32(offset, true); offset += 4;
+        const pixelBytes = width * height * 4;
+        if (width === 0 || height === 0) {
+            results.set(assetId, null);
+            continue;
+        }
+        if (offset + pixelBytes > buf.byteLength) {
+            throw new Error(`unpackPhotosThumbnails: truncated pixels at ${i} (${width}x${height})`);
+        }
+        const data = new Uint8ClampedArray(buf, offset, pixelBytes);
+        offset += pixelBytes;
+        results.set(assetId, { kind: "raw", width, height, data });
+    }
+    return results;
+}
+

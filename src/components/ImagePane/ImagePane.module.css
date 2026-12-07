@@ -13,3 +13,38 @@
   height: 100%;
   background-color: var(--bg);
 }
+
+.icloudDownloadPill {
+  position: absolute;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(14, 14, 16, 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  pointer-events: none;
+  user-select: none;
+}
+
+.icloudDownloadSpinner {
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--border);
+  border-top-color: var(--text-primary);
+  border-radius: 50%;
+  animation: icloudSpin 0.8s linear infinite;
+}
+
+@keyframes icloudSpin {
+  to { transform: rotate(360deg); }
+}

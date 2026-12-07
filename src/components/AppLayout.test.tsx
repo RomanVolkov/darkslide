@@ -152,4 +152,41 @@ describe("AppLayout editing-state visibility", () => {
         });
         expect(useAppState.getState().geometryEdit).toBe(false);
     });
+
+    it("hides workspace mode pill in files mode and shows it in photos and external_edit modes", async () => {
+        const processor = new ImageProcessor(await getBackend());
+        useAppState.setState({ workspaceMode: "files", photosAuthStatus: null });
+        render(<AppLayout processor={processor} />);
+
+        expect(screen.queryByTestId("workspace-mode-pill")).toBeNull();
+
+        act(() => {
+            useAppState.setState({
+                workspaceMode: "photos",
+                images: [
+                    { ...image("p1"), photosAssetId: "A/L0/001", isDirty: true },
+                ],
+                activeIndex: 0,
+            });
+        });
+        expect(screen.getByTestId("workspace-mode-pill").textContent).toContain("Apple Photos · 1 unsaved");
+
+        act(() => {
+            useAppState.setState({ workspaceMode: "external_edit" });
+        });
+        expect(screen.getByTestId("workspace-mode-pill").textContent).toContain("Photos · Edit With");
+
+        act(() => {
+            useAppState.setState({
+                workspaceMode: "photos",
+                images: [],
+                photosAuthStatus: "denied",
+            });
+        });
+        expect(screen.getByTestId("photos-permission-banner")).toBeInTheDocument();
+
+        act(() => {
+            useAppState.setState({ workspaceMode: "files", photosAuthStatus: null });
+        });
+    });
 });

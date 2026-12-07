@@ -49,6 +49,7 @@ export const FilmstripItem = memo(({
     style,
     left,
     top,
+    canDelete = true,
 }: {
     img: ImageEntry;
     active: boolean;
@@ -63,6 +64,7 @@ export const FilmstripItem = memo(({
     style?: Record<string, string | number>;
     left?: number;
     top?: number;
+    canDelete?: boolean;
 }) => {
     const edited = Adjustments.hasEdits(img.adjustments);
     const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -145,21 +147,30 @@ export const FilmstripItem = memo(({
                         <div className={s.spinner} />
                     </div>
                 )}
-                <button
-                    type="button"
-                    className={s.deleteBtn}
-                    onClick={(e) => {
-                        e.stopPropagation();
-                        ActionService.deleteSelected([img.id]);
-                    }}
-                    title="Remove image (⌫)"
-                    aria-label="Remove image"
-                    data-testid={`filmstrip-delete-btn-${img.id}`}
-                >
-                    <svg width="8" height="8" viewBox="0 0 8 8" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <path d="M1.5 1.5L6.5 6.5M6.5 1.5L1.5 6.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-                    </svg>
-                </button>
+                {canDelete && (
+                    <button
+                        type="button"
+                        className={s.deleteBtn}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            ActionService.deleteSelected([img.id]);
+                        }}
+                        title="Remove image (⌫)"
+                        aria-label="Remove image"
+                        data-testid={`filmstrip-delete-btn-${img.id}`}
+                    >
+                        <svg width="8" height="8" viewBox="0 0 8 8" fill="none" xmlns="http://www.w3.org/2000/svg">
+                            <path d="M1.5 1.5L6.5 6.5M6.5 1.5L1.5 6.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+                        </svg>
+                    </button>
+                )}
+                {img.isDirty && (
+                    <div
+                        className={s.dirtyDot}
+                        title="Unsaved changes (⌘S to save to Apple Photos)"
+                        data-testid={`filmstrip-dirty-dot-${img.id}`}
+                    />
+                )}
                 {edited && (
                     <div className={s.editDot} aria-hidden>
                         <svg width="9" height="9" viewBox="0 0 9 9" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -247,6 +258,7 @@ export const Filmstrip = memo(({ focused }: {
     const activeIndex = useAppState(s => s.activeIndex);
     const selectedIds = useAppState(s => s.selectedIds);
     const filmstripView = useAppState(s => s.filmstripView);
+    const workspaceMode = useAppState(s => s.workspaceMode);
     const grid = filmstripView === "grid";
 
     const [scrollPos, setScrollPos] = useState({ left: 0, top: 0 });
@@ -268,6 +280,7 @@ export const Filmstrip = memo(({ focused }: {
 
     const [thumbRev, setThumbRev] = useState(0);
     const loadingKeysRef = useRef<Set<string>>(new Set());
+    const inFlightPhotoAssetsRef = useRef<Set<string>>(new Set());
     const isMountedRef = useRef(true);
 
     const viewW = viewportSize.width;
@@ -590,22 +603,24 @@ export const Filmstrip = memo(({ focused }: {
                     ActionService.openExport();
                 },
             },
-            {
-                id: "sep-2",
-                label: "",
-                separator: true,
-            },
-            {
-                id: "delete",
-                label: targets.length > 1 ? `Remove ${targets.length} from Session` : "Remove from Session",
-                shortcut: "⌫",
-                destructive: true,
-                onClick: () => {
-                    ActionService.deleteSelected(targets);
+            ...(state.workspaceMode === "files" ? [
+                {
+                    id: "sep-2",
+                    label: "",
+                    separator: true,
                 },
-            },
+                {
+                    id: "delete",
+                    label: targets.length > 1 ? `Remove ${targets.length} from Session` : "Remove from Session",
+                    shortcut: "⌫",
+                    destructive: true,
+                    onClick: () => {
+                        ActionService.deleteSelected(targets);
+                    },
+                },
+            ] : []),
         ];
-    }, [contextMenu]);
+    }, [contextMenu, workspaceMode]);
 
     const handleOpen = useCallback((i: number) => {
         handleSelect(i);
@@ -740,9 +755,45 @@ export const Filmstrip = memo(({ focused }: {
 
             const neededFast: { img: ImageEntry; adjHash: number }[] = [];
             const neededHq: { img: ImageEntry; adjHash: number }[] = [];
+            const neededPhotoKit: { id: string; assetId: string; adjHash: number }[] = [];
+            const visibleAssetIds = new Set<string>();
+
+            for (const img of visible) {
+                if (img.photosAssetId) {
+                    visibleAssetIds.add(img.photosAssetId);
+                }
+            }
+
+            // Cancel any in-flight PhotoKit thumbnail fetches for items that scrolled out of visibleIds.
+            const stalePhotoAssets: string[] = [];
+            for (const aid of inFlightPhotoAssetsRef.current) {
+                if (!visibleAssetIds.has(aid)) {
+                    stalePhotoAssets.push(aid);
+                }
+            }
+            if (stalePhotoAssets.length > 0) {
+                for (const aid of stalePhotoAssets) {
+                    inFlightPhotoAssetsRef.current.delete(aid);
+                }
+                getBackend()
+                    .then(backend => backend.photosCancelThumbnails?.(stalePhotoAssets))
+                    .catch(() => {});
+            }
+
             for (const img of visible) {
                 const adjHash = hashAdjustments(img.adjustments);
                 const current = thumbnailRegistry.get(img.id);
+
+                // Unacquired Apple Photos items fetch fast cached thumbnails directly from PhotoKit
+                // without triggering full-res iCloud downloads.
+                if (img.photosAssetId && img.isAcquired === false) {
+                    const hasPhotoThumb = current !== undefined && current.maxDim === hqMaxDim;
+                    if (!hasPhotoThumb && !inFlightPhotoAssetsRef.current.has(img.photosAssetId)) {
+                        neededPhotoKit.push({ id: img.id, assetId: img.photosAssetId, adjHash });
+                    }
+                    continue;
+                }
+
                 const adjustmentsJson = JSON.stringify(img.adjustments);
                 const isCurrentAdj = current !== undefined && (current.adjHash === adjHash || (current.adjHash === undefined && current.adjJson === adjustmentsJson));
                 const fastKey = thumbKey(img.id, adjHash, "fast", FAST_THUMB_MAX_DIM);
@@ -756,6 +807,47 @@ export const Filmstrip = memo(({ focused }: {
                 }
             }
 
+            if (neededPhotoKit.length > 0) {
+                const sortedPhotoKit = neededPhotoKit
+                    .slice()
+                    .sort((a, b) => distanceOf(a.id) - distanceOf(b.id));
+                const idByAsset = new Map(sortedPhotoKit.map(item => [item.assetId, item]));
+                for (let i = 0; i < sortedPhotoKit.length; i += FAST_THUMBNAILS_PER_BATCH) {
+                    const chunk = sortedPhotoKit.slice(i, i + FAST_THUMBNAILS_PER_BATCH);
+                    const assetIds = chunk.map(c => c.assetId);
+                    for (const aid of assetIds) {
+                        inFlightPhotoAssetsRef.current.add(aid);
+                    }
+                    getBackend()
+                        .then(backend => backend.photosFetchThumbnails?.(assetIds, hqMaxDim))
+                        .then(map => {
+                            if (!map) return;
+                            for (const [aid, data] of map.entries()) {
+                                const meta = idByAsset.get(aid);
+                                if (meta && data) {
+                                    thumbnailRegistry.set(meta.id, {
+                                        data,
+                                        quality: "hq",
+                                        adjHash: meta.adjHash,
+                                        maxDim: hqMaxDim,
+                                    });
+                                }
+                            }
+                        })
+                        .catch(err => {
+                            console.error("Failed to fetch PhotoKit thumbnails:", err);
+                        })
+                        .finally(() => {
+                            for (const aid of assetIds) {
+                                inFlightPhotoAssetsRef.current.delete(aid);
+                            }
+                            if (isMountedRef.current) {
+                                setThumbRev(r => r + 1);
+                            }
+                        });
+                }
+            }
+
             enqueue("fast", FAST_THUMB_MAX_DIM, neededFast);
             enqueue("hq", hqMaxDim, neededHq);
             pumpQueueRef.current();
@@ -765,6 +857,13 @@ export const Filmstrip = memo(({ focused }: {
             if (batchRafRef.current !== null) {
                 cancelAnimationFrame(batchRafRef.current);
                 batchRafRef.current = null;
+            }
+            if (inFlightPhotoAssetsRef.current.size > 0) {
+                const pending = Array.from(inFlightPhotoAssetsRef.current);
+                inFlightPhotoAssetsRef.current.clear();
+                getBackend()
+                    .then(backend => backend.photosCancelThumbnails?.(pending))
+                    .catch(() => {});
             }
         };
     }, [images, visibleIds, thumbRev, grid]);
@@ -795,6 +894,13 @@ export const Filmstrip = memo(({ focused }: {
             if (batchRafRef.current !== null) {
                 cancelAnimationFrame(batchRafRef.current);
                 batchRafRef.current = null;
+            }
+            if (inFlightPhotoAssetsRef.current.size > 0) {
+                const pending = Array.from(inFlightPhotoAssetsRef.current);
+                inFlightPhotoAssetsRef.current.clear();
+                getBackend()
+                    .then(backend => backend.photosCancelThumbnails?.(pending))
+                    .catch(() => {});
             }
         };
     }, []);
@@ -1009,6 +1115,7 @@ export const Filmstrip = memo(({ focused }: {
                             pixelData={thumbnailRegistry.get(img.id)?.data}
                             left={left}
                             top={top}
+                            canDelete={workspaceMode === "files"}
                         />
                     ))}
                 </div>

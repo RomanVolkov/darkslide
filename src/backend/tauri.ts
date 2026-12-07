@@ -2,10 +2,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 const { listen } = await import("@tauri-apps/api/event");
 import { sep } from "@tauri-apps/api/path";
-import { unpackBatch, unpackThumbnails } from "./utils.ts"
+import { unpackBatch, unpackThumbnails, unpackPhotosThumbnails } from "./utils.ts"
 import type { Adjustments, PixelData } from "./types.ts";
 import type { RenderPreviewResult, ProcessingBackend, AutoWbResult } from "./index.ts";
-import type { SessionSummary, CreateSessionResult } from "../types";
+import type {
+    SessionSummary,
+    CreateSessionResult,
+    PhotosAuthStatus,
+    PhotosAssetMeta,
+    AcquiredPhotosImage,
+    PhotosSaveResult,
+} from "../types";
 
 const extensions = ["jpg", "jpeg", "png", "tiff", "tif", "webp", "bmp", "heic", "heif"];
 
@@ -119,6 +126,71 @@ export const backend: ProcessingBackend = {
     renameSession: (id, name) => invoke("rename_session", { id, name }),
 
     deleteSession: (id) => invoke("delete_session", { id }),
+
+    loadExternalEdit: async (path) => {
+        const buf = await invoke<ArrayBuffer>("load_external_edit_image", { path });
+        const results = unpackBatch(buf);
+        const first = results[0];
+        if (!first) {
+            throw new Error(`load_external_edit_image returned empty response for ${path}`);
+        }
+        return {
+            id: first.id,
+            filename: first.filename,
+            adjustments: first.adj,
+        };
+    },
+
+    saveExternalEdit: (id, adjustments) =>
+        invoke("save_external_edit", { id, adjustments }),
+
+    photosAuthStatus: () => invoke<PhotosAuthStatus>("photos_auth_status"),
+
+    photosRequestAuth: () => invoke<PhotosAuthStatus>("photos_request_auth"),
+
+    photosOpenPrivacySettings: () => invoke("photos_open_privacy_settings"),
+
+    photosListAll: () => invoke<PhotosAssetMeta[]>("photos_list_all"),
+
+    photosFetchThumbnails: async (assetIds, maxDim) => {
+        if (assetIds.length === 0) return new Map();
+        const buf = await invoke<ArrayBuffer>("photos_fetch_thumbnails_batch", {
+            assetIds,
+            maxDim,
+        });
+        return unpackPhotosThumbnails(buf);
+    },
+
+    photosCancelThumbnails: (assetIds) => {
+        if (assetIds.length === 0) return Promise.resolve();
+        return invoke("photos_cancel_thumbnails", { assetIds });
+    },
+
+    photosAcquireImage: (id, assetId, isPrefetch = false) =>
+        invoke<AcquiredPhotosImage>("photos_acquire_image", {
+            id,
+            assetId,
+            isPrefetch,
+        }),
+
+    photosCancelAcquire: (assetId) => invoke("photos_cancel_acquire", { assetId }),
+
+    photosSaveImage: (id, assetId, adjustments) =>
+        invoke<string>("photos_save_image", { id, assetId, adjustments }),
+
+    photosSaveAll: async (items, onProgress) => {
+        if (items.length === 0) return [];
+        onProgress(0, items.length);
+        const unsubscribe = await listen<{ done: number; total: number }>(
+            "save-progress",
+            (event) => onProgress(event.payload.done, event.payload.total),
+        );
+        try {
+            return await invoke<PhotosSaveResult[]>("photos_save_all", { items });
+        } finally {
+            unsubscribe();
+        }
+    },
 
     import: async (paths, onProgress) => {
         if (paths === null) {

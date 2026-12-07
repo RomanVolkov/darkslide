@@ -1,13 +1,14 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use darkslide_core::types::ProcessedImage;
 use lru::LruCache;
 
+use crate::types::ImageOrigin;
+
 pub fn load_or_decode_image(
     id: &uuid::Uuid,
-    base_images: Arc<Mutex<HashMap<String, PathBuf>>>,
+    base_images: Arc<Mutex<HashMap<String, ImageOrigin>>>,
     base_images_cache: Arc<Mutex<LruCache<String, ProcessedImage>>>,
     max_size: Option<u32>,
 ) -> Result<ProcessedImage, String> {
@@ -16,7 +17,7 @@ pub fn load_or_decode_image(
 
 pub fn load_or_decode_image_with_quality(
     id: &uuid::Uuid,
-    base_images: Arc<Mutex<HashMap<String, PathBuf>>>,
+    base_images: Arc<Mutex<HashMap<String, ImageOrigin>>>,
     base_images_cache: Arc<Mutex<LruCache<String, ProcessedImage>>>,
     max_size: Option<u32>,
     fast_only: bool,
@@ -41,7 +42,7 @@ pub fn load_or_decode_image_with_quality(
             .to_owned()
     };
 
-    let raw = std::fs::read(base.as_path()).map_err(|e| e.to_string())?;
+    let raw = std::fs::read(base.source_path()).map_err(|e| e.to_string())?;
     let decoded = darkslide_core::decode_image_with_size_and_quality(&raw, max_size, fast_only)?;
 
     if max_size.unwrap_or(darkslide_core::PREVIEW_MAX_DIM) >= darkslide_core::PREVIEW_MAX_DIM {

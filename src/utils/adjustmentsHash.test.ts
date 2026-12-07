@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { hashAdjustments } from "./adjustmentsHash";
+import { hashAdjustments, hashAdjustmentsHex } from "./adjustmentsHash";
 import { DEFAULT_ADJUSTMENTS } from "../types/adjustments";
 import type { Adjustments } from "../backend/types";
 
@@ -190,5 +190,22 @@ describe("hashAdjustments", () => {
             hashes.add(hashAdjustments(adj));
         }
         expect(hashes.size).toBe(total);
+    });
+});
+
+describe("hashAdjustmentsHex cross-language parity", () => {
+    it("matches Rust golden test vectors and ignores as_shot_wb", () => {
+        expect(hashAdjustmentsHex(DEFAULT_ADJUSTMENTS)).toBe("f9e1c85e");
+
+        const withWb = structuredClone(DEFAULT_ADJUSTMENTS);
+        withWb.as_shot_wb.kelvin = 5200;
+        withWb.as_shot_wb.neutral_rgb = [0.5, 1.0, 0.75];
+        expect(hashAdjustmentsHex(withWb)).toBe("f9e1c85e");
+
+        const edited = structuredClone(withWb);
+        edited.light.exposure = 0.3;
+        edited.color.temperature = 15;
+        edited.geometry.straighten = -1.5;
+        expect(hashAdjustmentsHex(edited)).toBe("761b8921");
     });
 });

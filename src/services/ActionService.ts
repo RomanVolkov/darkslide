@@ -1,6 +1,7 @@
 import { useAppState } from "../state/appState";
 import { ImageProcessor } from "./ImageProcessor";
 import { loadImages } from "./FileHandlers";
+import { openApplePhotos, saveCurrentToPhotos, saveAllToPhotos } from "./PhotosHandlers";
 import { openPalette } from "./SessionService";
 import { setActivePanel } from "./PanelManager";
 import { Panel } from "../components/constants";
@@ -13,6 +14,9 @@ import { thumbnailRegistry } from "./thumbnailRegistry";
 export enum CommandId {
     FileOpen = "file_open",
     FileOpenReplace = "file_open_replace",
+    OpenApplePhotos = "file_open_photos",
+    SaveToPhotos = "photos_save",
+    SaveAllToPhotos = "photos_save_all",
     SessionPalette = "session_palette",
     FileExport = "file_export",
     ImageRotate = "image_rotate",
@@ -39,6 +43,18 @@ export class ActionService {
         const store = useAppState;
         const count = store.getState().images.length;
         await loadImages(null, store, processor, replace, replace || count === 0);
+    }
+
+    static async openApplePhotos(processor: ImageProcessor): Promise<void> {
+        await openApplePhotos(useAppState, processor);
+    }
+
+    static async saveToPhotos(processor: ImageProcessor): Promise<void> {
+        await saveCurrentToPhotos(useAppState, processor);
+    }
+
+    static async saveAllToPhotos(processor: ImageProcessor): Promise<void> {
+        await saveAllToPhotos(useAppState, processor);
     }
 
     static openExport(): void {
@@ -88,6 +104,7 @@ export class ActionService {
         if (store.showKeymap) store.setShowKeymap(false);
         if (store.showEraseConfirm) store.setShowEraseConfirm(false);
         if (store.showSessions) store.setShowSessions(false);
+        if (store.livePhotoWarningTarget) store.setLivePhotoWarningTarget(null);
     }
 
     static toggleOriginal(show?: boolean): void {
@@ -129,6 +146,7 @@ export class ActionService {
         }
 
         const store = useAppState.getState();
+        if (store.workspaceMode !== "files") return;
         const all = store.images;
         const active = all[store.activeIndex];
         const rawDeleteIds = targetIds instanceof Set
@@ -296,7 +314,7 @@ export class ActionService {
 
     static selectAll(): void {
         const store = useAppState.getState();
-        if (store.showExport || store.showKeymap || store.showEraseConfirm || store.showSessions) return;
+        if (store.showExport || store.showKeymap || store.showEraseConfirm || store.showSessions || store.livePhotoWarningTarget) return;
         if (keyboardManager.getActive() === RegistrationID.lut) return;
         if (store.images.length === 0) return;
         store.selectAll();
@@ -328,6 +346,15 @@ export class ActionService {
                 return true;
             case CommandId.FileOpenReplace:
                 if (processor) await this.openImages(processor, true);
+                return true;
+            case CommandId.OpenApplePhotos:
+                if (processor) await this.openApplePhotos(processor);
+                return true;
+            case CommandId.SaveToPhotos:
+                if (processor) await this.saveToPhotos(processor);
+                return true;
+            case CommandId.SaveAllToPhotos:
+                if (processor) await this.saveAllToPhotos(processor);
                 return true;
             case CommandId.SessionPalette:
                 this.openSessions();

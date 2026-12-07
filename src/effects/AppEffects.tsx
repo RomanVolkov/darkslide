@@ -4,6 +4,7 @@ import { ImageRenderer } from "../services/ImageRenderer";
 import { registerGlobalShortcuts } from "../services/globalShortcuts";
 import { lutState } from "../state/lutState";
 import { loadImages } from "../services/FileHandlers";
+import { openExternalEdit } from "../services/PhotosHandlers";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppState } from "../state/appState";
@@ -58,8 +59,15 @@ export function AppEffects({ processor }: { processor: ImageProcessor }) {
         let prevTitle = "";
         const syncTitle = () => {
             const state = useAppState.getState();
-            const activeSession = state.sessions.find(s => s.id === state.sessionId);
-            const title = activeSession?.name ? `Darkslide - ${activeSession.name}` : "Darkslide";
+            let title: string;
+            if (state.workspaceMode === "photos") {
+                title = "Darkslide - Apple Photos";
+            } else if (state.workspaceMode === "external_edit") {
+                title = "Darkslide - Apple Photos (Edit With)";
+            } else {
+                const activeSession = state.sessions.find(s => s.id === state.sessionId);
+                title = activeSession?.name ? `Darkslide - ${activeSession.name}` : "Darkslide";
+            }
             if (title === prevTitle) return;
             prevTitle = title;
             if (typeof document !== "undefined") {
@@ -97,6 +105,8 @@ export function AppEffects({ processor }: { processor: ImageProcessor }) {
 
         let unlistenCli: (() => void) | undefined;
         let unlistenMenu: (() => void) | undefined;
+        let unlistenExternalEdit: (() => void) | undefined;
+        let unlistenPhotosProgress: (() => void) | undefined;
         const setup = async () => {
             const store = useAppState;
             unlistenCli = await listen<string[]>("cli-open-files", (event) => {
@@ -118,6 +128,9 @@ export function AppEffects({ processor }: { processor: ImageProcessor }) {
                     const textExempt = new Set<string>([
                         CommandId.FileOpen,
                         CommandId.FileOpenReplace,
+                        CommandId.OpenApplePhotos,
+                        CommandId.SaveToPhotos,
+                        CommandId.SaveAllToPhotos,
                         CommandId.SessionPalette,
                         CommandId.FileExport,
                         CommandId.EditEraseDb,
@@ -129,9 +142,30 @@ export function AppEffects({ processor }: { processor: ImageProcessor }) {
                 ActionService.execute(event.payload, processor);
             });
 
-            const pending = await invoke<string[]>("get_pending_files", {});
-            if (pending.length > 0) {
-                loadImages(pending, store, processor, true, true);
+            unlistenExternalEdit = await listen<string>("external-edit-open", (event) => {
+                void openExternalEdit(event.payload, store, processor);
+            });
+
+            unlistenPhotosProgress = await listen<{ id: string; asset_id: string; progress: number }>(
+                "photos-download-progress",
+                (event) => {
+                    const { id, asset_id, progress } = event.payload;
+                    const s = store.getState();
+                    const active = s.images[s.activeIndex];
+                    if (active?.id === id) {
+                        s.setPhotosDownloadProgress({ id, assetId: asset_id, progress });
+                    }
+                },
+            );
+
+            const pendingExternal = await invoke<string | null>("get_pending_external_edit", {}).catch(() => null);
+            if (typeof pendingExternal === "string" && pendingExternal.length > 0) {
+                void openExternalEdit(pendingExternal, store, processor);
+            } else {
+                const pending = await invoke<string[]>("get_pending_files", {});
+                if (Array.isArray(pending) && pending.length > 0) {
+                    loadImages(pending, store, processor, true, true);
+                }
             }
 
             const profiling =
@@ -163,6 +197,8 @@ export function AppEffects({ processor }: { processor: ImageProcessor }) {
             unregisterHistory();
             unlistenCli?.();
             unlistenMenu?.();
+            unlistenExternalEdit?.();
+            unlistenPhotosProgress?.();
         };
     }, [processor]);
 

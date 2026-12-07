@@ -79,4 +79,16 @@ describe("ImagePane", () => {
             expect(container.querySelector("canvas")).not.toBeNull();
         });
     });
+
+    it("shows non-blocking iCloud download progress overlay for the active image", () => {
+        const testId = "img-icloud-1";
+        useAppState.setState({
+            images: [{ id: testId, filename: "cloud.heic", adjustments: DEFAULT_ADJUSTMENTS }],
+            activeIndex: 0,
+            photosDownloadProgress: { id: testId, assetId: "ASSET/L0/001", progress: 0.45 },
+        });
+
+        const { getByTestId } = render(<ImagePane />);
+        expect(getByTestId("icloud-download-progress").textContent).toContain("45%");
+    });
 });

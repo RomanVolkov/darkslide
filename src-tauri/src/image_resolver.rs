@@ -8,7 +8,7 @@ use darkslide_core::types::Adjustments;
 /// Only a bounded head of the file is read (EXIF lives near the start for
 /// JPEG/TIFF); HEIC falls back to its full-file container parser via
 /// `extract_exif`. Returns the default (no correction) on any failure.
-fn read_as_shot_wb(path: &Path) -> AsShotWb {
+pub fn read_as_shot_wb(path: &Path) -> AsShotWb {
     use std::io::Read;
 
     let mut file = match std::fs::File::open(path) {

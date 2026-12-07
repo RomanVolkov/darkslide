@@ -19,10 +19,13 @@ use tokio::task::JoinSet;
 use log::debug;
 
 
+pub mod adjustments_hash;
 pub mod cli;
 pub mod db;
 pub mod image_resolver;
 pub mod io;
+pub mod macos_open;
+pub mod photos;
 pub mod render;
 pub mod types;
 pub mod utils;
@@ -103,10 +106,173 @@ async fn load_images_batch(
     // Lock once for the whole batch insert.
     let mut bases = state.base_images.lock().unwrap();
     for (id, path, _) in decoded {
-        bases.insert(id.clone(), path);
+        bases.insert(id.clone(), types::ImageOrigin::Disk(path));
     }
 
     Ok(tauri::ipc::Response::new(packed))
+}
+
+/// Load a single ephemeral image handed off by Apple Photos ("Edit With").
+///
+/// Never reads or writes xattr UUIDs, never creates SQLite `image_record` or
+/// session rows, and assigns a fresh in-memory UUIDv4 for the session.
+pub fn load_external_edit_internal(
+    path: &str,
+    state: &types::AppState,
+) -> Result<(String, PathBuf, Adjustments), String> {
+    let path_buf = PathBuf::from(path);
+    if !path_buf.exists() {
+        return Err(format!("external edit file does not exist: {path}"));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut adjustments = Adjustments::default();
+    adjustments.as_shot_wb = image_resolver::read_as_shot_wb(path_buf.as_path());
+
+    state
+        .base_images
+        .lock()
+        .unwrap()
+        .insert(id.clone(), types::ImageOrigin::ExternalTemp(path_buf.clone()));
+
+    Ok((id, path_buf, adjustments))
+}
+
+#[tauri::command]
+async fn load_external_edit_image(
+    path: String,
+    state: tauri::State<'_, types::AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    log::info!("load_external_edit_image: path={}", path);
+    let item = load_external_edit_internal(&path, &state)?;
+    let packed = utils::pack_images(&[item]);
+    Ok(tauri::ipc::Response::new(packed))
+}
+
+fn external_edit_image_type(path: &std::path::Path) -> darkslide_core::types::ImageType {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => darkslide_core::types::ImageType::PNG(
+            darkslide_core::types::PngCompressionLevel::Default,
+        ),
+        Some("tif" | "tiff") => darkslide_core::types::ImageType::TIFF,
+        Some("webp") => darkslide_core::types::ImageType::WEBP,
+        _ => darkslide_core::types::ImageType::JPG(95),
+    }
+}
+
+/// Render full-res and atomically overwrite an `ImageOrigin::ExternalTemp` file
+/// in place so Photos.app detects the save and imports the edit non-destructively.
+pub async fn save_external_edit_internal(
+    id: &str,
+    adjustments: &darkslide_core::types::Adjustments,
+    state: &types::AppState,
+) -> Result<(), String> {
+    let target_path = {
+        let bases = state.base_images.lock().unwrap();
+        match bases.get(id) {
+            Some(types::ImageOrigin::ExternalTemp(p)) => p.clone(),
+            Some(_) => return Err(format!("image {id} is not an external edit image")),
+            None => return Err(format!("unknown image id: {id}")),
+        }
+    };
+
+    let _permit = EXPORT_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let uid = uuid::Uuid::parse_str(id).map_err(|e| e.to_string())?;
+    let img = render::render_image(uid, adjustments, None, false, state).await?;
+
+    let ext_lower = target_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let is_heic = matches!(ext_lower.as_deref(), Some("heic" | "heif"));
+    let image_type = external_edit_image_type(&target_path);
+
+    let encoded_image = tokio::task::spawn_blocking(move || {
+        darkslide_core::encode(&img, image_type)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let data = utils::inject_exif(uid, encoded_image, state).await;
+
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| format!("invalid target path: {}", target_path.display()))?;
+    let tmp_name = format!(
+        ".darkslide-ext-{}.{}",
+        uuid::Uuid::new_v4(),
+        ext_lower.as_deref().unwrap_or("jpg")
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    #[cfg(target_os = "macos")]
+    if is_heic {
+        let jpg_tmp = parent.join(format!(".darkslide-ext-{}.jpg", uuid::Uuid::new_v4()));
+        tokio::fs::write(&jpg_tmp, &data)
+            .await
+            .map_err(|e| e.to_string())?;
+        let jpg_tmp_clone = jpg_tmp.clone();
+        let tmp_path_clone = tmp_path.clone();
+        let sips_res = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("sips")
+                .args(["-s", "format", "heic"])
+                .arg(&jpg_tmp_clone)
+                .args(["--out"])
+                .arg(&tmp_path_clone)
+                .output()
+        })
+        .await;
+        let _ = tokio::fs::remove_file(&jpg_tmp).await;
+        match sips_res {
+            Ok(Ok(out)) if out.status.success() => {}
+            _ => {
+                // Fall back to writing JPEG bytes directly if sips HEIC encode fails.
+                tokio::fs::write(&tmp_path, &data)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    } else {
+        tokio::fs::write(&tmp_path, &data)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = is_heic;
+        tokio::fs::write(&tmp_path, &data)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    tokio::fs::rename(&tmp_path, &target_path)
+        .await
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            e.to_string()
+        })?;
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_external_edit(
+    id: String,
+    adjustments: darkslide_core::types::Adjustments,
+    state: tauri::State<'_, types::AppState>,
+) -> Result<(), String> {
+    log::info!("save_external_edit: id={}", id);
+    save_external_edit_internal(&id, &adjustments, &state).await
 }
 
 /// Desktop preview render
@@ -294,11 +460,24 @@ pub fn unload_images_internal(ids: &[String], state: &types::AppState) {
     let mut base_cache = state.base_images_cache.lock().unwrap();
     let mut exif = state.exif_cache.lock().unwrap();
     let mut thumbs = state.thumbnails.lock().unwrap();
+    let mut removed_photos = false;
     for id in ids {
-        bases.remove(id);
+        if let Some(types::ImageOrigin::Photos { .. }) = bases.remove(id) {
+            removed_photos = true;
+        }
         base_cache.pop(id);
         exif.pop(id);
     }
+    let has_remaining_photos = bases
+        .values()
+        .any(|origin| matches!(origin, types::ImageOrigin::Photos { .. }));
+    drop(bases);
+
+    if removed_photos && !has_remaining_photos {
+        state.photos_service.release_editing_inputs();
+        *state.active_photos_acquire.lock().unwrap() = None;
+    }
+
     // Thumbnails are keyed `<id>:<quality>:<max_dim>:<adjHash>`, so evict every
     // entry whose leading id segment matches one of the unloaded images.
     let id_set: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
@@ -318,7 +497,7 @@ pub fn unload_images_internal(ids: &[String], state: &types::AppState) {
 pub async fn remove_images_from_session(
     ids: &[String],
     session_id: Option<i64>,
-    base_images: &Mutex<HashMap<String, PathBuf>>,
+    base_images: &Mutex<HashMap<String, types::ImageOrigin>>,
     db: &db::Db,
 ) -> Result<(), String> {
     let Some(sid) = session_id else {
@@ -328,6 +507,7 @@ pub async fn remove_images_from_session(
         let bases = base_images.lock().unwrap();
         ids.iter()
             .filter_map(|id| bases.get(id))
+            .filter_map(|origin| origin.disk_path())
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
     };
@@ -397,33 +577,54 @@ async fn update_adjustments(
     state: tauri::State<'_, types::AppState>,
 ) -> Result<(), String> {
     let uid = uuid::Uuid::parse_str(&id).map_err(|e| e.to_string())?;
-    state.db_instance.update_adjustments(uid, &adjustments).await
+    photos::commands::persist_adjustments_for_origin(uid, &adjustments, false, &state).await
 }
 
-#[tauri::command]
-async fn clear_all_adjustments(
-    state: tauri::State<'_, types::AppState>,
-) -> Result<(), String> {
+pub async fn clear_all_adjustments_internal(state: &types::AppState) -> Result<(), String> {
     state.db_instance.clear_all_image_records().await?;
     let bases = state.base_images.lock().unwrap().clone();
-    for (id_str, path) in bases {
+    for (id_str, origin) in bases {
+        let Some(path) = origin.disk_path() else {
+            continue;
+        };
         if let Ok(uid) = uuid::Uuid::parse_str(&id_str) {
-            let file_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             let _ = state
                 .db_instance
-                .insert_image_record_with_uuid(uid, Some(&path), file_size)
+                .insert_image_record_with_uuid(uid, Some(path), file_size)
                 .await;
         }
     }
     Ok(())
 }
 
-/// take list of pending files if opened with cli
 #[tauri::command]
-fn get_pending_files(state: tauri::State<'_, io::PendingFiles>) -> Vec<String> {
+async fn clear_all_adjustments(
+    state: tauri::State<'_, types::AppState>,
+) -> Result<(), String> {
+    clear_all_adjustments_internal(&state).await
+}
+
+/// take list of pending files if opened with cli or Finder Open With
+#[tauri::command]
+fn get_pending_files(
+    state: tauri::State<'_, io::PendingFiles>,
+    open_state: tauri::State<'_, macos_open::PendingOpenState>,
+) -> Vec<String> {
+    open_state.mark_frontend_ready();
     let drained = state.files.lock().unwrap().drain(..).collect::<Vec<_>>();
     log::info!("get_pending_files: returning {:?}", drained);
     drained
+}
+
+/// take pending Apple Photos "Edit With" handoff path if launched via macOS Open URL
+#[tauri::command]
+fn get_pending_external_edit(
+    open_state: tauri::State<'_, macos_open::PendingOpenState>,
+) -> Option<String> {
+    let path = open_state.take_pending_external_edit();
+    log::info!("get_pending_external_edit: returning {:?}", path);
+    path
 }
 
 #[cfg(feature = "profiling")]
@@ -787,6 +988,10 @@ pub fn run() {
             let file_menu = SubmenuBuilder::new(handle, "File")
                 .item(&MenuItemBuilder::with_id("file_open", "Open Images...").accelerator("o").build(handle)?)
                 .item(&MenuItemBuilder::with_id("file_open_replace", "Open & Replace Images...").accelerator("Shift+O").build(handle)?)
+                .item(&MenuItemBuilder::with_id("file_open_photos", "Open Apple Photos...").accelerator("CmdOrCtrl+Shift+O").build(handle)?)
+                .separator()
+                .item(&MenuItemBuilder::with_id("photos_save", "Save to Apple Photos").accelerator("CmdOrCtrl+S").build(handle)?)
+                .item(&MenuItemBuilder::with_id("photos_save_all", "Save All to Apple Photos").accelerator("CmdOrCtrl+Shift+S").build(handle)?)
                 .separator()
                 .item(&MenuItemBuilder::with_id("session_palette", "Sessions...").accelerator("s").build(handle)?)
                 .separator()
@@ -884,6 +1089,7 @@ pub fn run() {
             app.manage(io::PendingFiles {
                 files: Mutex::new(files),
             });
+            app.manage(macos_open::PendingOpenState::default());
 
             let base_images = Arc::new(Mutex::new(HashMap::new()));
             let base_images_cache = Arc::new(Mutex::new(lru::LruCache::new(
@@ -912,6 +1118,12 @@ pub fn run() {
                 }
             };
             let active_image_id = Arc::new(Mutex::new(None));
+            let photos_backend = Arc::new(photos::ffi::SwiftPhotosBackend::new());
+            let photos_service = Arc::new(photos::PhotosService::new(
+                photos_backend,
+                db_instance.clone(),
+            ));
+            let active_photos_acquire = Arc::new(Mutex::new(None));
 
             app.manage(types::AppState {
                 base_images,
@@ -922,6 +1134,8 @@ pub fn run() {
                 db_instance,
                 gpu,
                 active_image_id,
+                photos_service,
+                active_photos_acquire,
             });
 
             // Failsafe: ensure window is revealed even if frontend bootstrap errors or hangs
@@ -940,6 +1154,8 @@ pub fn run() {
             {
                 tauri::generate_handler![
                     load_images_batch,
+                    load_external_edit_image,
+                    save_external_edit,
                     render_preview,
                     render_thumbnail,
                     render_thumbnails_batch,
@@ -959,6 +1175,17 @@ pub fn run() {
                     rename_session,
                     delete_session,
                     get_pending_files,
+                    get_pending_external_edit,
+                    photos::commands::photos_auth_status,
+                    photos::commands::photos_request_auth,
+                    photos::commands::photos_open_privacy_settings,
+                    photos::commands::photos_list_all,
+                    photos::commands::photos_fetch_thumbnails_batch,
+                    photos::commands::photos_cancel_thumbnails,
+                    photos::commands::photos_acquire_image,
+                    photos::commands::photos_cancel_acquire,
+                    photos::commands::photos_save_image,
+                    photos::commands::photos_save_all,
                     is_scenario_mode,
                     save_web_profile,
                     cleanup_dir,
@@ -971,6 +1198,8 @@ pub fn run() {
             {
                 tauri::generate_handler![
                     load_images_batch,
+                    load_external_edit_image,
+                    save_external_edit,
                     render_preview,
                     render_thumbnail,
                     render_thumbnails_batch,
@@ -990,16 +1219,66 @@ pub fn run() {
                     rename_session,
                     delete_session,
                     get_pending_files,
+                    get_pending_external_edit,
+                    photos::commands::photos_auth_status,
+                    photos::commands::photos_request_auth,
+                    photos::commands::photos_open_privacy_settings,
+                    photos::commands::photos_list_all,
+                    photos::commands::photos_fetch_thumbnails_batch,
+                    photos::commands::photos_cancel_thumbnails,
+                    photos::commands::photos_acquire_image,
+                    photos::commands::photos_cancel_acquire,
+                    photos::commands::photos_save_image,
+                    photos::commands::photos_save_all,
                 ]
             }
         })
         .build(tauri::generate_context!())
         .expect("Failed to build the app")
         .run(|app_handler, event| {
-            if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app_handler.try_state::<types::AppState>() {
-                    let _ = state.db_instance.cleanup_if_ephemeral();
+            match event {
+                tauri::RunEvent::Exit => {
+                    if let Some(state) = app_handler.try_state::<types::AppState>() {
+                        let _ = state.db_instance.cleanup_if_ephemeral();
+                    }
                 }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Opened { urls } => {
+                    if let Some(batch) = macos_open::classify_opened_urls(&urls) {
+                        if let Some(window) = app_handler.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                        let ready = app_handler
+                            .try_state::<macos_open::PendingOpenState>()
+                            .map(|s| s.is_frontend_ready())
+                            .unwrap_or(false);
+                        match batch {
+                            macos_open::OpenedBatch::PhotosExternalEdit(path) => {
+                                let path_str = path.to_string_lossy().into_owned();
+                                log::info!("RunEvent::Opened: Photos external edit {path_str} (ready={ready})");
+                                if ready {
+                                    let _ = app_handler.emit("external-edit-open", &path_str);
+                                } else if let Some(s) = app_handler.try_state::<macos_open::PendingOpenState>() {
+                                    s.set_pending_external_edit(path_str);
+                                }
+                            }
+                            macos_open::OpenedBatch::Files(paths) => {
+                                let path_strs: Vec<String> = paths
+                                    .into_iter()
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect();
+                                log::info!("RunEvent::Opened: {} files (ready={ready})", path_strs.len());
+                                if ready {
+                                    let _ = app_handler.emit("cli-open-files", &path_strs);
+                                } else if let Some(pending) = app_handler.try_state::<io::PendingFiles>() {
+                                    pending.files.lock().unwrap().extend(path_strs);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         })
 }
